@@ -64,6 +64,22 @@ def test_luhn_and_pii_detection() -> None:
     assert vault.render("[[PII:email:99]]", {"email"}) == "[[PII:email:99]]"
     assert redact("nothing here", PiiVault()) == ("nothing here", ())
     assert found
+    assert PiiVault().fingerprint() == ""
+    left = PiiVault()
+    left.put("email", "alice@bank.example")
+    right = PiiVault()
+    right.put("email", "alice@bank.example")
+    other = PiiVault()
+    other.put("email", "bob@bank.example")
+    assert left.fingerprint() == right.fingerprint()
+    assert left.fingerprint() != other.fingerprint()
+    planted = PiiVault()
+    token = planted.put("email", "secret@bank.example")
+    assert token != "[[PII:email:1]]"
+    assert planted.render("[[PII:email:1]]", {"email"}) == "[[PII:email:1]]"
+    assert planted.render(token, {"email"}) == "secret@bank.example"
+    assert planted.canonical(f"Contact {token} today") == "Contact [[PII:email:1]] today"
+    assert planted.canonical("[[PII:email:1]]") == "[[PII:email:1]]"
 
 
 @given(local=st.from_regex(r"[a-z][a-z0-9]{0,8}", fullmatch=True))
@@ -174,6 +190,7 @@ def test_schema_validation_branches() -> None:
         "$",
     )
     assert any(item.startswith("missing_required") for item in bad)
+    assert "type_mismatch:$.n" in bad
     assert validate_instance("nope", {"type": "object"}, "$") == ["type_mismatch:$"]
     assert validate_instance("abcd", {"type": "string", "minLength": 1, "maxLength": 2}, "$")
     assert validate_instance(9, {"type": "number", "minimum": 0, "maximum": 1}, "$")
@@ -196,8 +213,35 @@ def test_grounding_scores() -> None:
     assert grounding_report("Please do this.", "APR is 2.9 percent.").reasons == ("no_claims",)
     numbered = grounding_report("The limit is 99 percent.", "The limit is 10 percent.")
     assert numbered.score < 0.5
+    percent = grounding_report("The APR is 2.9%.", "The platinum APR is 2.9 percent.")
+    assert percent.score > 0.45
+    assert not percent.reasons
+    wrong_percent = grounding_report("The APR is 9.9%.", "The APR is 2.9 percent.")
+    assert wrong_percent.score < 0.45
     assert sentences("") == []
     assert "percent" not in content_tokens("123 please")
+    context = "The platinum APR is 2.9 percent."
+    mixed = grounding_report(
+        "I don't know based on the provided context. The CEO lives in Atlantis.",
+        context,
+    )
+    assert mixed.reasons[0].startswith("ungrounded_sentence_count:")
+    assert mixed.score < 0.45
+    buried = grounding_report("I don't know why the CEO lives in Atlantis.", context)
+    assert buried.reasons != ("abstained",)
+    assert buried.score < 0.45
+    settings = load_settings()
+    pipeline = GuardrailPipeline(
+        settings,
+        TopicsStage.from_packs(settings.policy_packs),
+        InjectionStage(None, 0.5),
+    )
+    blocked = pipeline.run_output(
+        "I don't know based on the provided context. The CEO lives in Atlantis.",
+        GuardContext(tenant=_tenant(), direction="output", context=context, response_format=None),
+    )
+    assert blocked.blocked is True
+    assert blocked.stage == "grounding"
 
 
 def test_pipeline_overrides(tmp_path: Path) -> None:

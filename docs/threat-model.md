@@ -24,7 +24,7 @@ This document scopes the gateway as a control in front of a model, not as a guar
 | Adversary | Capability | What the gateway does |
 | --- | --- | --- |
 | Tenant user | Sends jailbreaks, encoded instructions, documents that override the prompt, or asks for disallowed topics | Input heuristics, normalized views (homoglyphs, zero-width, leetspeak, base64, rot13), local classifier, topic pack |
-| Tenant user | Embeds PII and asks the model to echo it | Detection and tokenization before the provider call. Reversible types are restored only on the way out. Other types stay redacted |
+| Tenant user | Embeds PII and asks the model to echo it, or plants a `[[PII:kind:n]]` token | Detection and tokenization before the provider call. Tokens carry a per-request nonce. Reversible types are restored only for tokens this request created. Other types stay redacted |
 | Compromised or weak model | Emits secrets, ungrounded claims, or non-conforming JSON | Output injection, topics, schema check, lexical grounding against the system context |
 | Noisy upstream | Timeouts, 429s, 5xx | Jittered retries inside the candidate, then the next model. The breaker opens only after the retry budget is exhausted |
 | Curious operator or log scraper | Reads logs and the audit file | Structured logs and the audit file store a SHA-256 of the prompt, stage, decision, and reason codes |
@@ -33,7 +33,7 @@ This document scopes the gateway as a control in front of a model, not as a guar
 
 - Training-time data poisoning of a hosted model.
 - A jailbreak that uses a novel phrasing the heuristics and the small classifier both miss. That is why the suite is re-run in CI and why a failed case blocks the red-team command.
-- Cross-tenant cache leakage. Namespaces include tenant id and requested model. Do not point two tenants at one shared store key prefix by editing `_redis_key` without keeping that prefix.
+- Cross-tenant cache leakage. Namespaces include tenant id, requested model, `max_tokens`, response format, and a hash of replaced PII values. Do not point two tenants at one shared store key prefix by editing `_redis_key` without keeping that prefix.
 - TLS termination, key management, and network policy. Run the process behind the platform's ingress. Do not publish the admin key or the demo tenant keys.
 
 ## Residual risk

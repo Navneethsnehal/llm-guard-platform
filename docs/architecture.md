@@ -28,7 +28,7 @@ flowchart LR
     API --> Metrics
 ```
 
-Policy packs live in `configs/policies/*.yaml` and are bound to tenants in `configs/gateway.yaml`. Routes name an ordered list of models. A direct model id is also accepted and keeps the rest of its route as fallbacks.
+Policy packs live in `configs/policies/*.yaml` and are bound to tenants in `configs/gateway.yaml`. Routes name an ordered list of models. A direct model id is also accepted. Its fallbacks are the other models on the route that lists it earliest.
 
 ## Request lifecycle
 
@@ -49,7 +49,7 @@ sequenceDiagram
     alt blocked
         I-->>C: 400 content_filter
     else allowed
-        G->>K: Lookup tenant and model namespace
+        G->>K: Lookup tenant, model, options, and input-PII namespace
         alt cache hit and temperature is 0
             K-->>C: Cached completion, cost 0
         else miss

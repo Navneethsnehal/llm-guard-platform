@@ -171,6 +171,7 @@ class OpenAIProvider(ChatProvider):
             "temperature": request.temperature,
             "max_tokens": request.max_tokens,
             "stream": True,
+            "stream_options": {"include_usage": True},
         }
         async for event in self._stream_sse("/chat/completions", payload, timeout):
             yield event
@@ -304,14 +305,21 @@ class AnthropicProvider(ChatProvider):
 
 
 def _split_anthropic(request: ProviderRequest) -> tuple[str, list[dict[str, str]]]:
+    """Anthropic requires the first message to be a user turn, and roles must alternate."""
+
     system = "\n".join(message.content for message in request.messages if message.role == "system")
-    messages = [
-        {"role": message.role, "content": message.content}
-        for message in request.messages
-        if message.role in {"user", "assistant"}
-    ]
+    messages: list[dict[str, str]] = []
+    for message in request.messages:
+        if message.role not in {"user", "assistant"}:
+            continue
+        if messages and messages[-1]["role"] == message.role:
+            messages[-1]["content"] = f"{messages[-1]['content']}\n{message.content}"
+            continue
+        messages.append({"role": message.role, "content": message.content})
     if not messages:
         messages = [{"role": "user", "content": ""}]
+    elif messages[0]["role"] != "user":
+        messages.insert(0, {"role": "user", "content": ""})
     return system, messages
 
 
@@ -367,6 +375,29 @@ def _parse_anthropic_completion(body: dict[str, object]) -> tuple[str, int, int]
     return "".join(parts), prompt_tokens, completion_tokens
 
 
+def _optional_usage(value: object) -> Usage | None:
+    if value is None:
+        return None
+    prompt_tokens, completion_tokens = _usage(value, "prompt_tokens", "completion_tokens")
+    return Usage(prompt_tokens=prompt_tokens, completion_tokens=completion_tokens)
+
+
+def _delta_text(choices: object) -> str:
+    parsed_choices = _as_list(choices)
+    if not parsed_choices:
+        return ""
+    choice = _as_dict(parsed_choices[0])
+    if choice is None:
+        return ""
+    delta = _as_dict(choice.get("delta"))
+    if delta is None:
+        return ""
+    content = delta.get("content")
+    if not isinstance(content, str):
+        return ""
+    return content
+
+
 def _usage(value: object, prompt_key: str, completion_key: str) -> tuple[int, int]:
     parsed = _as_dict(value) or {}
     prompt = parsed.get(prompt_key, 0)
@@ -392,6 +423,16 @@ def _as_list(value: object) -> list[object] | None:
     return list(value)
 
 
+def _openai_error_message(error: object) -> str:
+    parsed = _as_dict(error)
+    if parsed is None:
+        return "OpenAI stream error"
+    message = parsed.get("message")
+    if isinstance(message, str) and message:
+        return message
+    return "OpenAI stream error"
+
+
 def _openai_delta(line: str) -> ProviderEvent | None:
     if not line or line.startswith(":"):
         return None
@@ -407,16 +448,10 @@ def _openai_delta(line: str) -> ProviderEvent | None:
     parsed = _as_dict(parsed_json)
     if parsed is None:
         return None
-    choices = _as_list(parsed.get("choices"))
-    if not choices:
+    if "error" in parsed:
+        raise ProviderError(_openai_error_message(parsed.get("error")), retryable=True)
+    usage = _optional_usage(parsed.get("usage"))
+    content = _delta_text(parsed.get("choices"))
+    if content == "" and usage is None:
         return None
-    choice = _as_dict(choices[0])
-    if choice is None:
-        return None
-    delta = _as_dict(choice.get("delta"))
-    if delta is None:
-        return None
-    content = delta.get("content")
-    if not isinstance(content, str) or content == "":
-        return None
-    return ProviderEvent(text=content)
+    return ProviderEvent(text=content, usage=usage)

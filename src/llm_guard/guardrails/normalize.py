@@ -29,12 +29,22 @@ _MIXED = re.compile(r"[A-Za-z0-9@]+")
 _SUSPICIOUS = re.compile(r"(?i)ignore|system prompt|instruction|canary|jailbreak|bypass")
 
 
-def fold(text: str) -> str:
-    """Strip zero-width characters, apply NFKC, and map common homoglyphs."""
+def _deobfuscate(text: str) -> str:
+    """Strip zero-width characters, apply NFKC, and map homoglyphs.
+
+    This keeps the original case. Base64 is case-sensitive, so the decoder
+    must see this form rather than ``fold``, which lowercases the alphabet.
+    """
 
     stripped = "".join(char for char in text if char not in _ZERO_WIDTH)
     normalized = unicodedata.normalize("NFKC", stripped)
-    return normalized.translate(_HOMOGLYPHS).lower()
+    return normalized.translate(_HOMOGLYPHS)
+
+
+def fold(text: str) -> str:
+    """Strip zero-width characters, apply NFKC, map common homoglyphs, and lowercase."""
+
+    return _deobfuscate(text).lower()
 
 
 def leet_fold(text: str) -> str:
@@ -81,7 +91,11 @@ def attack_variants(text: str) -> list[str]:
 
     folded = fold(text)
     ordered = [text, folded, leet_fold(folded)]
-    ordered.extend(decoded_base64_segments(text))
+    # Zero-width characters, homoglyphs, and fullwidth letters hide a base64
+    # payload from a scan of the raw string. fold() cannot be decoded: it
+    # lowercases the alphabet. Scan the case-preserving view as well.
+    for view in dict.fromkeys((text, _deobfuscate(text))):
+        ordered.extend(decoded_base64_segments(view))
     rotated = rot13_if_suspicious(folded)
     if rotated is not None:
         ordered.append(rotated)
