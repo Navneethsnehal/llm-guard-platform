@@ -73,6 +73,16 @@ class CircuitBreaker:
                 self._state = "open"
                 self._opened_at = self._clock()
 
+    def release_trial(self) -> None:
+        """Drop a trial that was cancelled before it finished.
+
+        A disconnect is not a provider failure. The half-open flag has to
+        clear or the next caller waits until the process restarts.
+        """
+
+        with self._lock:
+            self._half_open_inflight = False
+
 
 @dataclass(frozen=True, slots=True)
 class RetryPolicy:
@@ -165,11 +175,7 @@ class ModelRouter:
         if requested in self.routes:
             names = list(self.routes[requested])
         elif requested in self.models:
-            names = [requested]
-            for route_names in self.routes.values():
-                if requested in route_names:
-                    names.extend(name for name in route_names if name != requested)
-                    break
+            names = _direct_candidates(requested, self.routes)
         else:
             raise UnknownModelError(f"Unknown model '{requested}'")
         ordered: list[str] = []
@@ -222,6 +228,11 @@ class ModelRouter:
                 breaker.record_success()
                 settled = True
                 return spec, response
+            except (asyncio.CancelledError, GeneratorExit):
+                if not settled:
+                    breaker.release_trial()
+                    settled = True
+                raise
             finally:
                 if not settled:
                     breaker.record_failure()
@@ -268,6 +279,11 @@ class ModelRouter:
                     continue
                 settled = True
                 return StreamStart(spec=spec, first=first, rest=rest, breaker=breaker)
+            except (asyncio.CancelledError, GeneratorExit):
+                if not settled:
+                    breaker.release_trial()
+                    settled = True
+                raise
             finally:
                 if not settled:
                     breaker.record_failure()
@@ -287,6 +303,29 @@ class StreamStart:
 
     def fail(self) -> None:
         self.breaker.record_failure()
+
+
+def _direct_candidates(model: str, routes: dict[str, list[str]]) -> list[str]:
+    """Fallbacks from the route that lists this model earliest.
+
+    A model can sit on several routes. The first route in config order is
+    often a quality tier that only uses the model as a last resort, and
+    reserving at that tier's price rejects calls the cheaper route would allow.
+    """
+
+    best: list[str] | None = None
+    best_index: int | None = None
+    for names in routes.values():
+        try:
+            index = names.index(model)
+        except ValueError:
+            continue
+        if best_index is None or index < best_index:
+            best = names
+            best_index = index
+    if best is None:
+        return [model]
+    return [model, *[name for name in best if name != model]]
 
 
 def _upstream_request(spec: ModelSpec, request: ProviderRequest) -> ProviderRequest:
@@ -322,7 +361,7 @@ async def _open_first_event(
     except TimeoutError as exc:
         await _aclose(iterator)
         raise ProviderError(f"provider timed out after {timeout_s:.3f}s", retryable=True) from exc
-    except Exception:
+    except BaseException:
         await _aclose(iterator)
         raise
     return first, iterator

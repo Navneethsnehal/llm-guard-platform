@@ -2,6 +2,7 @@
 
 import asyncio
 import hashlib
+import json
 import logging
 import time
 import uuid
@@ -122,6 +123,9 @@ class Gateway:
         except GatewayError as exc:
             status = exc.code
             raise
+        except asyncio.CancelledError:
+            status = "cancelled"
+            raise
         finally:
             self._finish(prepared, request, status, tenant)
 
@@ -144,6 +148,8 @@ class Gateway:
         total_chars = sum(len(message.content) for message in request.messages)
         if total_chars > self.settings.server.max_body_chars:
             raise PayloadTooLargeError(f"Request exceeds {self.settings.server.max_body_chars} characters")
+        # Reject an unknown model before the limiter, so a bad id cannot drain the bucket.
+        self.router.candidates(request.model)
         self.limiter.consume(tenant.id)
         prompt_tokens = estimate_tokens(render_messages(request.messages))
         reserved = reservation_micro(
@@ -215,10 +221,7 @@ class Gateway:
             prepared.cache_result = "bypass"
             return None
         with self._span("cache.lookup"):
-            hit = await self.cache.lookup(
-                _cache_namespace(prepared),
-                render_messages(prepared.messages),
-            )
+            hit = await self.cache.lookup(_cache_namespace(prepared), _cache_text(prepared))
         if hit is None:
             prepared.cache_result = "miss"
             return None
@@ -264,7 +267,7 @@ class Gateway:
         if prepared.cache_result == "miss":
             await self.cache.store(
                 _cache_namespace(prepared),
-                render_messages(prepared.messages),
+                _cache_text(prepared),
                 response_text=outcome.text,
                 model=spec.name,
                 prompt_tokens=response.usage.prompt_tokens,
@@ -286,6 +289,12 @@ class Gateway:
             prepared.model_name = start.spec.name
         except GatewayError as exc:
             self._finish(prepared, request, exc.code, tenant)
+            raise
+        except asyncio.CancelledError:
+            self._finish(prepared, request, "cancelled", tenant)
+            raise
+        except Exception:
+            self._finish(prepared, request, "error", tenant)
             raise
         headers = result_headers_partial(prepared)
 
@@ -549,18 +558,43 @@ def _cacheable(request: CompletionRequest) -> bool:
     return request.use_cache and request.temperature == 0.0 and not request.stream
 
 
-def _cache_namespace(prepared: _Prepared) -> str:
-    """Tenant, requested model, and the input PII values.
+def _cache_text(prepared: _Prepared) -> str:
+    return prepared.vault.canonical(render_messages(prepared.messages))
 
-    Redaction maps different emails onto the same placeholder. Without the
-    fingerprint, those prompts share a hit and the cached completion can
-    contain the other caller's restored value.
+
+def _cache_namespace(prepared: _Prepared) -> str:
+    """Tenant, model, request options, and the input PII values.
+
+    Redaction maps different emails onto the same placeholder shape. The
+    fingerprint hashes kind and value, not the per-request nonce, so a repeat
+    of the same prompt still hits. max_tokens and response_format stay in the
+    key so a hit cannot skip a schema the earlier call never checked.
     """
 
-    base = f"{prepared.tenant.id}:{prepared.request.model}"
-    if not prepared.pii_fingerprint:
-        return base
-    return f"{base}:{prepared.pii_fingerprint}"
+    parts = [
+        prepared.tenant.id,
+        prepared.request.model,
+        _request_variant(prepared.request),
+    ]
+    if prepared.pii_fingerprint:
+        parts.append(prepared.pii_fingerprint)
+    return ":".join(parts)
+
+
+def _request_variant(request: CompletionRequest) -> str:
+    kind = ""
+    schema = ""
+    if request.response_format is not None:
+        kind = request.response_format.type
+        if request.response_format.json_schema is not None:
+            schema = json.dumps(
+                request.response_format.json_schema,
+                sort_keys=True,
+                separators=(",", ":"),
+                default=str,
+            )
+    material = f"{request.max_tokens}\0{kind}\0{schema}"
+    return hashlib.sha256(material.encode("utf-8")).hexdigest()
 
 
 def _merge_decision(input_decision: str, output_decision: str) -> str:

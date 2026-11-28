@@ -2,6 +2,7 @@
 
 import hashlib
 import re
+import secrets
 from dataclasses import dataclass
 
 _EMAIL = re.compile(r"\b([A-Za-z0-9._%+\-]+@[A-Za-z0-9.\-]+\.[A-Za-z]{2,})\b")
@@ -10,7 +11,7 @@ _SSN = re.compile(r"(?<!\d)(\d{3}-\d{2}-\d{4})(?!\d)")
 _CARD_GROUPED = re.compile(r"(?<!\d)((?:\d{4}[\s-]){3}\d{4})(?!\d)")
 _CARD_PLAIN = re.compile(r"(?<!\d)(\d{13,19})(?!\d)")
 _ACCOUNT = re.compile(r"(?i)\b(?:account|acct)\s*(?:number|no\.?|#)?\s*[:#]?\s*(\d{6,17})\b")
-_TOKEN = re.compile(r"\[\[PII:([a-z_]+):(\d+)\]\]")
+_TOKEN = re.compile(r"\[\[PII:([a-z_]+):(\d+):([0-9a-f]{16})\]\]")
 
 _PRIORITY = {
     "credit_card": 0,
@@ -35,24 +36,38 @@ class PiiVault:
     def __init__(self) -> None:
         self._values: dict[str, tuple[str, str]] = {}
         self._counts: dict[str, int] = {}
+        self._nonce = secrets.token_hex(8)
 
     def put(self, kind: str, value: str) -> str:
         self._counts[kind] = self._counts.get(kind, 0) + 1
-        token = f"[[PII:{kind}:{self._counts[kind]}]]"
+        token = f"[[PII:{kind}:{self._counts[kind]}:{self._nonce}]]"
         self._values[token] = (kind, value)
         return token
 
     def fingerprint(self) -> str:
         """Stable id for the values replaced in this request.
 
-        Token text is not enough to tell two redacted prompts apart: the first
-        email is always ``[[PII:email:1]]``.
+        The token nonce changes every request, so the hash is the kind and
+        the value. Two prompts that redact to the same placeholder shape still
+        need different cache entries when the values differ.
         """
 
         if not self._values:
             return ""
-        material = "\n".join(f"{token}\0{kind}\0{value}" for token, (kind, value) in self._values.items())
-        return hashlib.sha256(material.encode("utf-8")).hexdigest()
+        rows = [f"{index}\0{kind}\0{value}" for index, (kind, value) in enumerate(self._values.values())]
+        return hashlib.sha256("\n".join(rows).encode("utf-8")).hexdigest()
+
+    def canonical(self, text: str) -> str:
+        """Drop the nonce so cache embeddings of the same redaction still match."""
+
+        def replace(match: re.Match[str]) -> str:
+            stored = self._values.get(match.group(0))
+            if stored is None:
+                return match.group(0)
+            kind, _value = stored
+            return f"[[PII:{kind}:{match.group(2)}]]"
+
+        return _TOKEN.sub(replace, text)
 
     def render(self, text: str, reversible: set[str]) -> str:
         def replace(match: re.Match[str]) -> str:

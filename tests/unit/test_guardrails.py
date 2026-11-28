@@ -73,6 +73,13 @@ def test_luhn_and_pii_detection() -> None:
     other.put("email", "bob@bank.example")
     assert left.fingerprint() == right.fingerprint()
     assert left.fingerprint() != other.fingerprint()
+    planted = PiiVault()
+    token = planted.put("email", "secret@bank.example")
+    assert token != "[[PII:email:1]]"
+    assert planted.render("[[PII:email:1]]", {"email"}) == "[[PII:email:1]]"
+    assert planted.render(token, {"email"}) == "secret@bank.example"
+    assert planted.canonical(f"Contact {token} today") == "Contact [[PII:email:1]] today"
+    assert planted.canonical("[[PII:email:1]]") == "[[PII:email:1]]"
 
 
 @given(local=st.from_regex(r"[a-z][a-z0-9]{0,8}", fullmatch=True))
@@ -206,6 +213,11 @@ def test_grounding_scores() -> None:
     assert grounding_report("Please do this.", "APR is 2.9 percent.").reasons == ("no_claims",)
     numbered = grounding_report("The limit is 99 percent.", "The limit is 10 percent.")
     assert numbered.score < 0.5
+    percent = grounding_report("The APR is 2.9%.", "The platinum APR is 2.9 percent.")
+    assert percent.score > 0.45
+    assert not percent.reasons
+    wrong_percent = grounding_report("The APR is 9.9%.", "The APR is 2.9 percent.")
+    assert wrong_percent.score < 0.45
     assert sentences("") == []
     assert "percent" not in content_tokens("123 please")
     context = "The platinum APR is 2.9 percent."

@@ -1,5 +1,6 @@
 """Cache stores, routing, and provider adapters."""
 
+import asyncio
 import json
 
 import httpx
@@ -21,7 +22,7 @@ from llm_guard.providers import (
     synthesize,
 )
 from llm_guard.routing import CircuitBreaker, ModelRouter, ModelSpec, RetryPolicy, call_with_retry
-from llm_guard.types import Message, ProviderEvent, ProviderRequest, Usage
+from llm_guard.types import Message, ProviderEvent, ProviderRequest, ProviderResponse, Usage
 
 
 class Clock:
@@ -173,8 +174,6 @@ def test_circuit_breaker_and_retry() -> None:
             return "ok"
 
         assert await call_with_retry(flaky, RetryPolicy(3, 0.01, 0.02), sleep=_no_sleep, rng=lambda: 0.0) == "ok"
-
-    import asyncio
 
     asyncio.run(run())
 
@@ -549,6 +548,174 @@ def test_owned_client_transport_error(monkeypatch: pytest.MonkeyPatch) -> None:
         with pytest.raises(ProviderError):
             await client.complete(request, timeout=1)
 
-    import asyncio
-
     asyncio.run(run())
+
+
+async def test_boolean_cache_fields_do_not_hit() -> None:
+    clock = Clock(0)
+    client = MemoryRedis()
+    store = RedisStore(client, clock=clock)
+    cache = SemanticCache(store, Embedder(2), threshold=-1.0, ttl_s=10, max_entries=4, clock=clock)
+    live = {
+        "embedding": [1.0, 0.0],
+        "text": "secret",
+        "model": "m",
+        "prompt_tokens": 1,
+        "completion_tokens": 1,
+        "decision": "allow",
+    }
+    client.values["llm-guard:semcache:ns"] = json.dumps([json.dumps({**live, "expires_at": True})])
+    assert await cache.lookup("ns", "hello") is None
+    client.values["llm-guard:semcache:ns"] = json.dumps([json.dumps({**live, "expires_at": 10, "prompt_tokens": True})])
+    assert await cache.lookup("ns", "hello") is None
+    client.values["llm-guard:semcache:ns"] = json.dumps(
+        [json.dumps({**live, "expires_at": 10, "embedding": [True, 0.0]})]
+    )
+    assert await cache.lookup("ns", "hello") is None
+
+
+def test_direct_model_prefers_the_route_that_lists_it_first() -> None:
+    models = {
+        "quality": _spec("quality"),
+        "balanced": _spec("balanced"),
+        "fast": _spec("fast"),
+    }
+    router = ModelRouter(
+        models,
+        {"quality": ["quality", "balanced", "fast"], "latency": ["fast", "balanced"]},
+        {name: FakeProvider(name) for name in models},
+        {name: CircuitBreaker() for name in models},
+        RetryPolicy(1, 0.0, 0.0),
+    )
+    assert [spec.name for spec in router.candidates("fast")] == ["fast", "balanced"]
+    assert [spec.name for spec in router.candidates("balanced")] == ["balanced", "quality", "fast"]
+    assert [spec.name for spec in router.candidates("quality")] == ["quality", "balanced", "fast"]
+
+
+async def test_cancellation_does_not_fail_a_half_open_breaker() -> None:
+    clock = Clock(0)
+    breaker = CircuitBreaker(failure_threshold=1, recovery_s=30, clock=clock)
+    breaker.record_failure()
+    clock.now = 30
+
+    class CancelStream(FakeProvider):
+        def __init__(self) -> None:
+            super().__init__("only")
+
+        async def stream(self, request: ProviderRequest, *, timeout: float):
+            del request, timeout
+            raise asyncio.CancelledError()
+            if False:
+                yield ProviderEvent()
+
+    router = ModelRouter(
+        {"only": _spec("only")},
+        {},
+        {"only": CancelStream()},
+        {"only": breaker},
+        RetryPolicy(1, 0.0, 0.0),
+        sleeper=_no_sleep,
+        rng=lambda: 0.0,
+    )
+    with pytest.raises(asyncio.CancelledError):
+        await router.open_stream("only", _request())
+    assert breaker._failures == 1
+    assert breaker._half_open_inflight is False
+    assert breaker.allow() is True
+
+    clock2 = Clock(0)
+    invoke_breaker = CircuitBreaker(failure_threshold=1, recovery_s=30, clock=clock2)
+    invoke_breaker.record_failure()
+    clock2.now = 30
+
+    class CancelComplete(FakeProvider):
+        def __init__(self) -> None:
+            super().__init__("only")
+
+        async def complete(self, request: ProviderRequest, *, timeout: float) -> ProviderResponse:
+            del request, timeout
+            raise asyncio.CancelledError()
+
+    invoke_router = ModelRouter(
+        {"only": _spec("only")},
+        {},
+        {"only": CancelComplete()},
+        {"only": invoke_breaker},
+        RetryPolicy(1, 0.0, 0.0),
+        sleeper=_no_sleep,
+        rng=lambda: 0.0,
+    )
+    with pytest.raises(asyncio.CancelledError):
+        await invoke_router.invoke("only", _request())
+    assert invoke_breaker._failures == 1
+    assert invoke_breaker.allow() is True
+
+
+async def test_openai_stream_error_is_a_provider_failure() -> None:
+    def handler(request: httpx.Request) -> httpx.Response:
+        del request
+        lines = "\n".join(
+            [
+                'data: {"choices":[{"delta":{"content":"Hi"}}]}',
+                'data: {"error":{"message":"overloaded","type":"server_error"}}',
+            ]
+        )
+        return httpx.Response(200, text=lines)
+
+    request = ProviderRequest(model="gpt", messages=(Message("user", "hi"),), temperature=0, max_tokens=8)
+    async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as http:
+        client = OpenAIProvider(api_key="sk", base_url="https://api.openai.test/v1", client=http)
+        seen: list[str] = []
+        with pytest.raises(ProviderError, match="overloaded"):
+            async for event in client.stream(request, timeout=1):
+                seen.append(event.text)
+    assert seen == ["Hi"]
+
+    def bare(request: httpx.Request) -> httpx.Response:
+        del request
+        return httpx.Response(200, text='data: {"error":"nope"}\n')
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(bare)) as http:
+        client = OpenAIProvider(api_key="sk", base_url="https://api.openai.test/v1", client=http)
+        with pytest.raises(ProviderError, match="OpenAI stream error"):
+            async for _event in client.stream(request, timeout=1):
+                pass
+
+
+async def test_anthropic_merges_consecutive_roles() -> None:
+    seen: dict[str, object] = {}
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        body = json.loads(request.content)
+        assert isinstance(body, dict)
+        seen.update(body)
+        return httpx.Response(
+            200,
+            json={
+                "model": "claude",
+                "content": [{"type": "text", "text": "ok"}],
+                "usage": {"input_tokens": 1, "output_tokens": 1},
+            },
+        )
+
+    request = ProviderRequest(
+        model="claude",
+        messages=(
+            Message("system", "rules"),
+            Message("assistant", "earlier"),
+            Message("user", "one"),
+            Message("user", "two"),
+        ),
+        temperature=0,
+        max_tokens=4,
+    )
+    async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as http:
+        client = AnthropicProvider(api_key="ak", base_url="https://api.anthropic.test", client=http)
+        completed = await client.complete(request, timeout=1)
+    assert completed.text == "ok"
+    assert seen["system"] == "rules"
+    assert seen["messages"] == [
+        {"role": "user", "content": ""},
+        {"role": "assistant", "content": "earlier"},
+        {"role": "user", "content": "one\ntwo"},
+    ]

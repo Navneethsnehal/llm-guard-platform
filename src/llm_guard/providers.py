@@ -305,14 +305,21 @@ class AnthropicProvider(ChatProvider):
 
 
 def _split_anthropic(request: ProviderRequest) -> tuple[str, list[dict[str, str]]]:
+    """Anthropic requires the first message to be a user turn, and roles must alternate."""
+
     system = "\n".join(message.content for message in request.messages if message.role == "system")
-    messages = [
-        {"role": message.role, "content": message.content}
-        for message in request.messages
-        if message.role in {"user", "assistant"}
-    ]
+    messages: list[dict[str, str]] = []
+    for message in request.messages:
+        if message.role not in {"user", "assistant"}:
+            continue
+        if messages and messages[-1]["role"] == message.role:
+            messages[-1]["content"] = f"{messages[-1]['content']}\n{message.content}"
+            continue
+        messages.append({"role": message.role, "content": message.content})
     if not messages:
         messages = [{"role": "user", "content": ""}]
+    elif messages[0]["role"] != "user":
+        messages.insert(0, {"role": "user", "content": ""})
     return system, messages
 
 
@@ -416,6 +423,16 @@ def _as_list(value: object) -> list[object] | None:
     return list(value)
 
 
+def _openai_error_message(error: object) -> str:
+    parsed = _as_dict(error)
+    if parsed is None:
+        return "OpenAI stream error"
+    message = parsed.get("message")
+    if isinstance(message, str) and message:
+        return message
+    return "OpenAI stream error"
+
+
 def _openai_delta(line: str) -> ProviderEvent | None:
     if not line or line.startswith(":"):
         return None
@@ -431,6 +448,8 @@ def _openai_delta(line: str) -> ProviderEvent | None:
     parsed = _as_dict(parsed_json)
     if parsed is None:
         return None
+    if "error" in parsed:
+        raise ProviderError(_openai_error_message(parsed.get("error")), retryable=True)
     usage = _optional_usage(parsed.get("usage"))
     content = _delta_text(parsed.get("choices"))
     if content == "" and usage is None:

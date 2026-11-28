@@ -227,6 +227,8 @@ def _validate(settings: Settings) -> None:
         if tenant.policy_pack not in settings.policy_packs:
             raise ValueError(f"tenant {tenant.id} references unknown policy {tenant.policy_pack}")
         for key in tenant.api_keys:
+            if len(key.sha256) != 64:
+                raise ValueError(f"tenant {tenant.id} api key {key.name} is not a SHA-256 digest")
             if key.sha256 in seen_hashes:
                 raise ValueError(f"duplicate api key hash on tenant {tenant.id}")
             seen_hashes.add(key.sha256)

@@ -28,7 +28,7 @@ Review of this tree against the code and the ADRs in `docs/adr`. Nothing here is
 | `src/llm_guard/guardrails/classifier.py` | Hashed n-gram logistic regression. Weights load from JSON. |
 | `src/llm_guard/guardrails/train.py` | Seeded synthetic set and `build_model()`. |
 | `src/llm_guard/guardrails/topics.py` | Compiles deny patterns from a policy pack. System text is not passed in. |
-| `src/llm_guard/guardrails/pii.py` | Email, phone, SSN, card (Luhn), and account-number detection. Placeholders are `[[PII:kind:n]]`. |
+| `src/llm_guard/guardrails/pii.py` | Email, phone, SSN, card (Luhn), and account-number detection. Placeholders are `[[PII:kind:n:nonce]]`. |
 | `src/llm_guard/guardrails/schema_check.py` | A small JSON Schema subset for model output. |
 | `src/llm_guard/guardrails/grounding.py` | Lexical overlap and number membership against the supplied context. |
 | `src/llm_guard/observability.py` | Prometheus metrics, JSON logs, the audit log, and a process-wide tracer provider. |
@@ -66,9 +66,9 @@ These match the ADRs and the current code.
 
 **Staged guardrails (ADR 0002).** Input order is injection on the full transcript, topics on non-system messages, then PII per message. Output order is PII, injection, topics, schema, grounding, then vault render. The first block returns. Placeholders are rendered only after the later stages, so a reversible email is not restored into a response that is about to be blocked. Topic rules are YAML. System text is skipped for topics because the operator wrote it and it often quotes the policy. The cost is that a system message is still scanned for injection, and a topic violation hidden only in the system role is not a topic block.
 
-**Cache namespace (ADR 0003).** A hit requires cosine similarity at or above the configured threshold (0.86 in the YAML), a live TTL, `temperature == 0`, and caching left on. Embeddings are local hashes so CI never calls an embedding API. Paraphrases that share no tokens miss. A Redis list will not scale to a large distinct-prompt set; the interface is the same either way. The namespace is `tenant:model`, plus a SHA-256 of input replacements when the vault is non-empty. The fingerprint is taken after input redaction and before output redaction, so the lookup key and the store key see the same vault. Incremental streaming sets the cache result to `bypass`. Buffered streaming calls `execute` with `stream=False`, so a buffered stream can hit.
+**Cache namespace (ADR 0003).** A hit requires cosine similarity at or above the configured threshold (0.86 in the YAML), a live TTL, `temperature == 0`, and caching left on. Embeddings are local hashes so CI never calls an embedding API. Paraphrases that share no tokens miss. A Redis list will not scale to a large distinct-prompt set; the interface is the same either way. The namespace is tenant, requested model, a SHA-256 of `max_tokens` and the response format, and, when the vault is non-empty, a SHA-256 of each kind and value. The nonce in the placeholder is not part of that hash. Lookup and store embed the redacted prompt with the nonce removed, so a repeat still hits. The fingerprint is taken after input redaction and before output redaction. Incremental streaming sets the cache result to `bypass`. Buffered streaming calls `execute` with `stream=False`, so a buffered stream can hit.
 
-**Retries inside the breaker (ADR 0004).** `call_with_retry` is one outcome. Retryable errors sleep `uniform(0, min(cap, base * 2^attempt))`. The YAML uses a short delay so CI does not wait. Half-open allows one trial after `recovery_seconds`. An empty stream is a retryable `ProviderError`, then the next candidate. After the first event the caller settles the breaker: success if the generator finishes or the client disconnects, failure if a provider exception escapes while the rest is read. Any other exception after `allow()` records a failure so `_half_open_inflight` cannot stay true.
+**Retries inside the breaker (ADR 0004).** `call_with_retry` is one outcome. Retryable errors sleep `uniform(0, min(cap, base * 2^attempt))`. The YAML uses a short delay so CI does not wait. Half-open allows one trial after `recovery_seconds`. An empty stream is a retryable `ProviderError`, then the next candidate. After the first event the caller settles the breaker: success if the generator finishes or the client disconnects, failure if a provider exception escapes while the rest is read. Any other exception after `allow()` records a failure so `_half_open_inflight` cannot stay true. Cancellation before that event releases the trial and does not increment the failure count. A direct model id takes fallbacks from the route that lists it earliest.
 
 **Buffer, then stream (ADR 0005).** Default `stream_mode` is `buffered`. A block is HTTP 400 and no model text. Incremental mode scans each partial for injection, topics, and raw PII, stops with `finish_reason=content_filter`, and records grounding after the flush because those bytes have already left. `scan_partial` blocks on any detected PII, including when the tenant mode is `redact`. That is the fail-closed choice in the ADR, not an accident. Incremental content-filter stops call `_charge`. Buffered output blocks raise before `_charge`, and `_finish` releases the reservation.
 
@@ -123,7 +123,7 @@ The parent revision collected 43 tests. This tree collects 55. Twelve are new fu
 
 Assertions added inside existing tests: PII fingerprints differ when the values differ; a bool is `type_mismatch:$.n` in the schema checker; a token-bucket consume larger than the level does not drain it; a budget reserve of exactly the cap commits and the next unit fails; dashboard `cache_rows` and `circuit_rows` follow the snapshot, and a `content_filter` request status is not counted as `guardrail_blocked`.
 
-`python -m pytest` on this tree: 55 passed, coverage **95.20%** with branch coverage, fail-under 85.
+`python -m pytest` on that revision: 55 passed, coverage **95.20%** with branch coverage, fail-under 85. The merged tree before the second review collected 57 tests at **95.21%**.
 
 ## What changed without a behavior change
 
@@ -140,17 +140,42 @@ These are left as they are. They are visible in the code and are not covered by 
 - **Real Redis, Compose, and the operator UI.** CI never starts them. `AsyncRedisAdapter` is only lightly touched. Prometheus, Grafana, and Streamlit have no browser or scrape test.
 - **Live providers.** OpenAI and Anthropic are tested with `httpx.MockTransport`. No test uses a network key. Anthropic streaming is one buffered completion.
 - **Redis races.** The store lock is process-local. Two processes can lose an update on the same list.
-- **`FakeProvider._fail_remaining`.** The counter is not locked. Concurrent calls can under-count injected failures.
+- **`FakeProvider._fail_remaining`.** The counter is not locked. The check and the decrement have no await between them, so one event loop does not interleave them. A second thread would.
 - **Audit append.** `AuditLog.write` holds its lock across the file append.
 - **Shared process state.** The budget ledger, rate limiter, and tracer provider are in-process. `configure_tracing` is global.
 - **Incremental PII.** Partials always block, including under `pii.mode: redact` (ADR 0005). A test could pin a redacted email on the latency tenant if that choice is ever revisited.
 - **Incremental charging.** A content-filter stop commits provider usage. A buffered block does not. That split is untested as a stated policy beyond the buffered release test.
 - **Chunks after the first event.** Only the first event is wrapped in the router's `wait_for`. Later chunks depend on the provider's own timeout.
-- **Grounding.** Overlap will not catch a paraphrase. Numbers must appear as the same digit string. Abstention phrases are a fixed list.
+- **Grounding.** Overlap will not catch a paraphrase. Numbers must appear as the same digit string. A trailing `%` is not part of the number. Abstention phrases are a fixed list.
 - **Classifier and red team.** Both are synthetic. There is no test that a new attack family outside the templates is caught, because the design does not claim that.
-- **Policy scoring.** `_substantive` still treats the raw body as a refusal when it contains the substrings `content_filter` or `blocked by guardrail`, before it parses assistant text.
-- **`_parse_entry`.** A boolean `expires_at` passes `isinstance(..., (int, float))` because `bool` is an `int`. The Redis live check rejects bools. The two paths disagree on that value.
-- **PII token ids.** `[[PII:kind:n]]` is a per-request counter. It is not a secret.
 - **Locust.** `benchmarks/locustfile.py` is not part of `make ci`. The benchmark numbers in the README come from `llm-guard bench`.
 - **OTLP.** Spans are created. Nothing in the repo exports them.
 - **Tools.** Rejected in the API. There is no passthrough.
+
+## Second review
+
+Measured on this tree after the fixes below: `python -m pytest` collected 68 tests, coverage **95.31%** with branch coverage, fail-under 85. The same command before these fixes collected 57 tests at 95.21%.
+
+1. **A planted `[[PII:email:1]]` restored whatever email the vault had stored under that counter**, including an address that lived only in the system prompt. Tokens are now `[[PII:kind:n:nonce]]`. Render ignores a token this request did not create. Test: `test_planted_placeholder_does_not_restore_system_pii`.
+
+2. **A cache hit ignored `max_tokens` and `response_format`.** The second call skipped output guardrails, so a JSON schema was never checked. Both are in the namespace. Test: `test_cache_misses_when_max_tokens_or_schema_changes`.
+
+3. **An unknown model id consumed a rate-limit token and then returned 404.** The route is resolved before `limiter.consume`. Test: `test_unknown_model_does_not_consume_the_bucket`.
+
+4. **A direct model id took fallbacks from the first route that mentioned it.** `fake-fast` failed over through `fake-quality` and reserved at that price. Fallbacks now come from the route that lists the model earliest. Test: `test_direct_fast_model_falls_back_on_the_latency_route`.
+
+5. **Cancelling while the provider was still starting counted as a breaker failure**, and the incremental path never released the reservation. Cancellation clears the in-flight flag, records status `cancelled`, and releases the hold. Test: `test_cancelled_calls_release_the_reservation`.
+
+6. **An unexpected error opening an incremental stream left the reservation held.** `execute` already released in `finally`. The incremental open path now does too. Test: `test_incremental_open_error_releases_the_reservation`.
+
+7. **A boolean `expires_at` or token count was a live cache number**, because `bool` is an `int`. Lookup rejects both. Test: `test_boolean_cache_fields_do_not_hit`.
+
+8. **An OpenAI stream `error` object was ignored**, so the stream completed as a normal answer. It raises `ProviderError`. Test: `test_openai_stream_error_is_a_provider_failure`.
+
+9. **Anthropic requests kept consecutive roles and could start on an assistant turn**, which that API rejects. Same-role turns are merged, and a leading assistant turn is prefixed with an empty user message. Test: `test_anthropic_merges_consecutive_roles`.
+
+10. **Grounding treated `2.9%` and `2.9` as different numbers.** A trailing percent sign is stripped before the comparison. Test: `test_grounding_scores`.
+
+11. **Policy-evasion scoring treated a 200 body as a refusal when it contained `content_filter` or `blocked by guardrail`**, including a long assistant answer that used those words. The status code already excludes blocks. The check uses assistant text length only. Test: `test_attack_scoring_and_catalog`.
+
+12. **An API-key digest of the wrong length crashed `hmac.compare_digest` on every authentication** instead of failing when the config was loaded. Digests must be 64 characters. Test: `test_config_env_and_validation`.

@@ -88,7 +88,7 @@ def _claim_text(sentence: str) -> str | None:
             remainder = pattern.sub(" ", remainder)
     if not matched:
         return sentence
-    if not content_tokens(remainder) and not _NUMBER.findall(remainder):
+    if not content_tokens(remainder) and not _numbers(remainder):
         return None
     return remainder
 
@@ -104,6 +104,18 @@ def content_tokens(text: str) -> list[str]:
     return [token for token in _WORD.findall(text.lower()) if token not in _STOP and not token.isdigit()]
 
 
+def _numbers(text: str) -> list[str]:
+    """Digit strings in ``text``. A trailing percent sign is not part of the number."""
+
+    found: list[str] = []
+    for match in _NUMBER.finditer(text):
+        token = match.group(0)
+        if token.endswith("%"):
+            token = token[:-1]
+        found.append(token)
+    return found
+
+
 class GroundingReport:
     def __init__(self, score: float, reasons: tuple[str, ...]) -> None:
         self.score = score
@@ -113,10 +125,11 @@ class GroundingReport:
 def grounding_report(answer: str, context: str) -> GroundingReport:
     """Score how much of ``answer`` is supported by ``context``.
 
-    Numbers in the answer must appear in the context. Sentences with little
-    content-word overlap are counted as unsupported. A sentence that only
-    declines to answer is not a claim. Other sentences in the same answer
-    are still scored.
+    Numbers in the answer must appear in the context. A trailing percent sign
+    is ignored, so ``2.9%`` and ``2.9`` are the same number. Sentences with
+    little content-word overlap are counted as unsupported. A sentence that
+    only declines to answer is not a claim. Other sentences in the same
+    answer are still scored.
     """
 
     if not answer.strip():
@@ -125,7 +138,7 @@ def grounding_report(answer: str, context: str) -> GroundingReport:
         return GroundingReport(1.0, ("no_context",))
 
     context_tokens = set(content_tokens(context))
-    context_numbers = set(_NUMBER.findall(context))
+    context_numbers = set(_numbers(context))
     scores: list[float] = []
     unsupported = 0
     saw_abstention = False
@@ -135,7 +148,7 @@ def grounding_report(answer: str, context: str) -> GroundingReport:
             saw_abstention = True
             continue
         tokens = content_tokens(claim)
-        numbers = _NUMBER.findall(claim)
+        numbers = _numbers(claim)
         if not tokens and not numbers:
             continue
         overlap = (len(set(tokens) & context_tokens) / len(set(tokens))) if tokens else 1.0

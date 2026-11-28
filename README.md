@@ -17,7 +17,7 @@ For each request the gateway:
 1. Authenticates the bearer key by comparing SHA-256 digests.
 2. Consumes a token bucket and reserves a daily budget in integer micro-USD. The reservation uses the most expensive model on the route.
 3. Runs input guardrails: injection on the full transcript (system text included), topic rules on non-system text, then PII.
-4. Looks up a semantic cache when `temperature` is 0, caching is on, and the call is not streaming. Incremental streaming always bypasses the cache. Buffered streaming runs the non-streaming path first, so it can hit.
+4. Looks up a semantic cache when `temperature` is 0, caching is on, and the call is not streaming. The key includes `max_tokens` and `response_format`, so a hit cannot skip a schema the earlier call never checked. Incremental streaming always bypasses the cache. Buffered streaming runs the non-streaming path first, so it can hit.
 5. Calls the route with jittered retries inside a circuit breaker, then the next candidate.
 6. Runs output guardrails: PII, injection, topics, JSON schema (when a response format is set), lexical grounding, then vault render. The first block stops the pipeline.
 7. Commits the actual cost, or releases the reservation on failure. A cache hit commits zero. A buffered output block also releases the hold. An incremental content-filter stop charges the usage it has.
@@ -40,7 +40,7 @@ The request sequence is in [docs/architecture.md](docs/architecture.md). Tradeof
 
 Guardrail stages record a decision and reason codes. The audit log stores a SHA-256 of the rendered prompt, not the prompt. Prometheus metrics and OpenTelemetry spans are created in process. No OTLP exporter is bundled. `configure_tracing` installs one process-wide tracer provider.
 
-Embeddings are hashed lexical vectors (word unigrams, bigrams, character trigrams). The store is an in-memory map or one Redis list per namespace. The namespace is the tenant, the requested model, and, when input PII was replaced, a SHA-256 of the placeholder, kind, and value.
+Embeddings are hashed lexical vectors (word unigrams, bigrams, character trigrams). The store is an in-memory map or one Redis list per namespace. The namespace is the tenant, the requested model, a SHA-256 of `max_tokens` and the response format, and, when input PII was replaced, a SHA-256 of each kind and value. Placeholders are `[[PII:kind:n:nonce]]`. The nonce is per request, so a caller cannot plant `[[PII:email:1]]` and have the vault fill it in. Cache embeddings use the placeholder without the nonce.
 
 ## How to run
 
@@ -84,7 +84,7 @@ Demo keys are plaintext only in [SECURITY.md](SECURITY.md) and the tests. `confi
 
 `LLM_GUARD_ADMIN_KEY`, `REDIS_URL`, and `LLM_GUARD_CACHE=memory|redis` override the YAML. Provider keys are read from `OPENAI_API_KEY` and `ANTHROPIC_API_KEY`.
 
-Routes in the checked-in config are `quality` (fake-quality, fake-balanced, fake-fast), `latency` and `cost` (fake-fast, fake-balanced), and `unstable-demo` (fake-unstable, fake-fast). A direct model id is accepted and keeps the rest of its route as fallbacks. `gpt-4o-mini` and `claude-3-5-haiku` are configured and are not on those routes.
+Routes in the checked-in config are `quality` (fake-quality, fake-balanced, fake-fast), `latency` and `cost` (fake-fast, fake-balanced), and `unstable-demo` (fake-unstable, fake-fast). A direct model id is accepted. Its fallbacks are the other models on the route that lists it earliest, so `fake-fast` stays with `fake-balanced` rather than the quality tier. `gpt-4o-mini` and `claude-3-5-haiku` are configured and are not on those routes.
 
 ## Commands and measured numbers
 
@@ -138,7 +138,7 @@ Faithfulness is the lexical grounding score of the assistant text against the ca
 
 ### Tests
 
-`python -m pytest` collected 55 tests and passed them. Coverage.py, branch coverage on, reported **95.20%** (fail-under 85). The parent revision collected 43 tests. Hypothesis tests in this tree are the token bucket (`max_examples=40`) and email redaction (`max_examples=25`).
+`python -m pytest` collected 68 tests and passed them. Coverage.py, branch coverage on, reported **95.31%** (fail-under 85). Before the fixes in this review the same command collected 57 tests at 95.21%. Hypothesis tests in this tree are the token bucket (`max_examples=40`) and email redaction (`max_examples=25`).
 
 ## Project structure
 
@@ -162,19 +162,19 @@ benchmarks/locustfile.py
 
 - **OpenAI facade.** Callers send chat completions. Unsupported fields are rejected. [ADR 0001](docs/adr/0001-openai-compatible-facade.md)
 - **Stages with reasons.** Input order is injection, topics, PII. Output order is PII, injection, topics, schema, grounding, then vault render. System text is not scanned for topics. [ADR 0002](docs/adr/0002-composable-guardrails.md)
-- **Tenant-scoped cache.** The namespace adds a hash of replaced input PII. Embeddings stay local. [ADR 0003](docs/adr/0003-tenant-scoped-cache.md)
-- **Retries inside the breaker.** One retry sequence is one outcome. An empty stream falls through. Fallback happens only before the first event. [ADR 0004](docs/adr/0004-retries-inside-the-breaker.md)
+- **Tenant-scoped cache.** The namespace adds a hash of replaced input PII, plus `max_tokens` and the response format. Embeddings stay local. [ADR 0003](docs/adr/0003-tenant-scoped-cache.md)
+- **Retries inside the breaker.** One retry sequence is one outcome. An empty stream falls through. Fallback happens only before the first event. Cancelling while that event is still pending is not a failure. [ADR 0004](docs/adr/0004-retries-inside-the-breaker.md)
 - **Buffer, then stream.** The regulated default finishes output guardrails before the first SSE byte. [ADR 0005](docs/adr/0005-buffer-then-stream.md)
 - **Bootstrap gate.** A regression needs a confidence interval and a minimum effect. [ADR 0006](docs/adr/0006-bootstrap-release-gate.md)
 - **Local classifier.** Weights are JSON. The operating threshold cannot sit below the holdout calibration. [ADR 0007](docs/adr/0007-local-injection-classifier.md)
 
 ## What this tree does not do
 
-- It does not call OpenAI or Anthropic in tests or CI. The clients fail closed without a key. Anthropic `stream()` performs one `complete()` and yields that text; it is not token streaming.
+- It does not call OpenAI or Anthropic in tests or CI. The clients fail closed without a key. Anthropic `stream()` performs one `complete()` and yields that text; it is not token streaming. Consecutive same-role turns are merged, and a leading assistant turn is prefixed with an empty user turn, because that API rejects anything else.
 - It does not run Redis, Docker Compose, Prometheus, Grafana, or Streamlit in CI. The Redis cache is tested with an in-memory fake client. The Redis lock is per process.
 - It does not accept tool or function calls.
 - It does not export traces. Spans exist only if the operator adds a span processor.
-- The injection classifier and the red-team pack are synthetic regression checks. Grounding is lexical overlap plus number membership.
+- The injection classifier and the red-team pack are synthetic regression checks. Grounding is lexical overlap plus number membership. A trailing percent sign is not part of the number, so `2.9%` and `2.9` match.
 
 <!--
 Owner note for Navneeth Jadav: rewrite this section in your own voice if you want.
@@ -183,7 +183,7 @@ The bullets only describe lessons that are visible in this repository.
 
 ## What I learned
 
-- Redaction is not an identity. The first email in a request is always `[[PII:email:1]]`, so a cache key made from the redacted text mixes callers.
+- Redaction is not an identity. The same placeholder shape can hide different emails, so the cache hashes the kind and the value. The token also carries a per-request nonce; a caller who plants `[[PII:email:1]]` does not receive the restored value. Cache embeddings drop that nonce so a repeat of the same prompt still hits.
 - `seq[-0:]` is the whole sequence. A cap has to treat a non-positive limit on its own.
 - One upstream incident should be one breaker outcome. Counting every retry opens the circuit on a blip the retry policy was meant to absorb.
 - An async generator's cleanup can run after the caller's `aclose()` returns. Settling a breaker in the outer `finally` can race that cleanup.

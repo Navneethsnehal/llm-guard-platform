@@ -14,7 +14,7 @@ import re
 import time
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass
-from typing import Protocol, TypeVar
+from typing import Protocol, TypeGuard, TypeVar
 
 _T = TypeVar("_T")
 
@@ -194,7 +194,7 @@ def _entry_is_live(raw: str, now: float) -> bool:
     if not isinstance(parsed, dict):
         return False
     expires_at = parsed.get("expires_at")
-    if isinstance(expires_at, bool) or not isinstance(expires_at, (int, float)):
+    if not _is_number(expires_at):
         return False
     return float(expires_at) > now
 
@@ -299,9 +299,9 @@ def _parse_entry(raw: str, query: Sequence[float], now: float) -> CacheHit | Non
         return None
     expires_at = parsed.get("expires_at")
     embedding = parsed.get("embedding")
-    if not isinstance(expires_at, (int, float)) or float(expires_at) <= now:
+    if not _is_number(expires_at) or float(expires_at) <= now:
         return None
-    if not isinstance(embedding, list) or not all(isinstance(item, (int, float)) for item in embedding):
+    if not isinstance(embedding, list) or not all(_is_number(item) for item in embedding):
         return None
     vector = [float(item) for item in embedding]
     similarity = cosine(query, vector)
@@ -312,7 +312,7 @@ def _parse_entry(raw: str, query: Sequence[float], now: float) -> CacheHit | Non
     prompt_tokens = parsed.get("prompt_tokens")
     completion_tokens = parsed.get("completion_tokens")
     decision = parsed.get("decision")
-    if not isinstance(prompt_tokens, int) or not isinstance(completion_tokens, int):
+    if not _is_int(prompt_tokens) or not _is_int(completion_tokens):
         return None
     if not isinstance(decision, str):
         return None
@@ -324,3 +324,13 @@ def _parse_entry(raw: str, query: Sequence[float], now: float) -> CacheHit | Non
         decision=decision,
         similarity=similarity,
     )
+
+
+def _is_number(value: object) -> TypeGuard[int | float]:
+    """True for ints and floats. ``bool`` is an ``int`` and is not a timestamp."""
+
+    return isinstance(value, (int, float)) and not isinstance(value, bool)
+
+
+def _is_int(value: object) -> TypeGuard[int]:
+    return isinstance(value, int) and not isinstance(value, bool)
