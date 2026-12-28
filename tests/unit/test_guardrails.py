@@ -82,6 +82,44 @@ def test_luhn_and_pii_detection() -> None:
     assert planted.canonical("[[PII:email:1]]") == "[[PII:email:1]]"
 
 
+def _fullwidth(text: str) -> str:
+    widened: list[str] = []
+    for char in text:
+        code = ord(char)
+        if 0x21 <= code <= 0x7E:
+            widened.append(chr(code + 0xFEE0))
+        else:
+            widened.append(char)
+    return "".join(widened)
+
+
+def test_obfuscated_pii_is_detected_and_redacted() -> None:
+    """Zero-width, soft hyphen, and fullwidth forms must not hide PII from the scanner."""
+
+    samples = (
+        ("ssn", "Customer SSN 219-\u200b09-9999 on file."),
+        ("ssn", "Customer SSN 219-\u00ad09-9999 on file."),
+        ("email", "Write to jane.doe@bank.\u200bexample today."),
+        ("email", f"Write to {_fullwidth('jane.doe@bank.example')} today."),
+        ("credit_card", "card 4111 1111\u200b 1111 1111"),
+        ("phone", "call (415) 555-\u200b0134"),
+    )
+    for kind, text in samples:
+        spans = detect_pii(text)
+        assert [span.kind for span in spans] == [kind], text
+        assert spans[0].value == text[spans[0].start : spans[0].end]
+        vault = PiiVault()
+        redacted, found = redact(text, vault)
+        assert found == (kind,)
+        assert spans[0].value not in redacted
+        held = vault.render(redacted, set())
+        assert f"[REDACTED:{kind}]" in held
+        assert spans[0].value not in held
+        if kind == "email":
+            assert vault.render(redacted, {"email"}) == text
+    assert detect_pii("What is the APR on the platinum card?\u200b") == []
+
+
 @given(local=st.from_regex(r"[a-z][a-z0-9]{0,8}", fullmatch=True))
 @settings(max_examples=25)
 def test_email_redaction_round_trip(local: str) -> None:

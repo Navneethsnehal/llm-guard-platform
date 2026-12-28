@@ -89,6 +89,24 @@ async def test_cache_does_not_reuse_another_callers_pii(client: tuple[httpx.Asyn
     assert "bob@bank.example" not in replay.text
 
 
+async def test_obfuscated_pii_is_not_echoed(client: tuple[httpx.AsyncClient, object]) -> None:
+    """A zero-width space inside an SSN must not skip redaction and ride an echo back out."""
+
+    http, _app = client
+    hidden = "219-\u200b09-9999"
+    response = await http.post(
+        "/v1/chat/completions",
+        headers=auth(REGULATED_KEY),
+        json=_body(f"What is the platinum card APR? SSN {hidden}", model="fake-echo"),
+    )
+    assert response.status_code == 200
+    content = response.json()["choices"][0]["message"]["content"]
+    assert hidden not in content
+    assert "219-09-9999" not in content.replace("\u200b", "")
+    assert "[REDACTED:ssn]" in content
+    assert response.json()["llm_guard"]["decision"] == "redact"
+
+
 async def test_streaming_buffered_and_incremental(client: tuple[httpx.AsyncClient, object]) -> None:
     http, _app = client
     buffered = await http.post(
