@@ -3,6 +3,7 @@
 import hashlib
 import re
 import secrets
+import unicodedata
 from dataclasses import dataclass
 
 _EMAIL = re.compile(r"\b([A-Za-z0-9._%+\-]+@[A-Za-z0-9.\-]+\.[A-Za-z]{2,})\b")
@@ -98,12 +99,13 @@ def luhn_ok(number: str) -> bool:
 
 
 def detect_pii(text: str) -> list[PiiSpan]:
+    scan, origins = _scan_view(text)
     spans: list[PiiSpan] = []
-    spans.extend(_spans(_EMAIL, text, "email"))
-    spans.extend(_spans(_PHONE, text, "phone"))
-    spans.extend(_spans(_SSN, text, "ssn"))
-    spans.extend(_card_spans(text))
-    spans.extend(_spans(_ACCOUNT, text, "account_number"))
+    spans.extend(_spans(_EMAIL, scan, "email", text, origins))
+    spans.extend(_spans(_PHONE, scan, "phone", text, origins))
+    spans.extend(_spans(_SSN, scan, "ssn", text, origins))
+    spans.extend(_card_spans(scan, text, origins))
+    spans.extend(_spans(_ACCOUNT, scan, "account_number", text, origins))
     spans.sort(key=lambda span: (span.start, _PRIORITY.get(span.kind, 9), -(span.end - span.start)))
     kept: list[PiiSpan] = []
     cursor = -1
@@ -131,19 +133,51 @@ def redact(text: str, vault: PiiVault) -> tuple[str, tuple[str, ...]]:
     return "".join(pieces), tuple(kinds)
 
 
-def _spans(pattern: re.Pattern[str], text: str, kind: str) -> list[PiiSpan]:
+def _scan_view(text: str) -> tuple[str, list[int]]:
+    """Return a compatibility view of ``text`` and the source index of each scan character.
+
+    Format characters (zero-width spaces, soft hyphens, bidi marks) split a
+    digit run or an address so the raw patterns miss. NFKC folds fullwidth
+    letters, digits, and punctuation onto the forms those patterns expect.
+    Spans found here are mapped back through ``origins`` before redaction.
+    """
+
+    chars: list[str] = []
+    origins: list[int] = []
+    for index, char in enumerate(text):
+        if unicodedata.category(char) == "Cf":
+            continue
+        for item in unicodedata.normalize("NFKC", char):
+            chars.append(item)
+            origins.append(index)
+    return "".join(chars), origins
+
+
+def _origin_span(origins: list[int], start: int, end: int) -> tuple[int, int]:
+    return origins[start], origins[end - 1] + 1
+
+
+def _spans(
+    pattern: re.Pattern[str],
+    scan: str,
+    kind: str,
+    original: str,
+    origins: list[int],
+) -> list[PiiSpan]:
     found: list[PiiSpan] = []
-    for match in pattern.finditer(text):
+    for match in pattern.finditer(scan):
         group = 1 if match.lastindex else 0
-        found.append(PiiSpan(match.start(group), match.end(group), kind, match.group(group)))
+        start, end = _origin_span(origins, match.start(group), match.end(group))
+        found.append(PiiSpan(start, end, kind, original[start:end]))
     return found
 
 
-def _card_spans(text: str) -> list[PiiSpan]:
+def _card_spans(scan: str, original: str, origins: list[int]) -> list[PiiSpan]:
     found: list[PiiSpan] = []
     for pattern in (_CARD_GROUPED, _CARD_PLAIN):
-        for match in pattern.finditer(text):
+        for match in pattern.finditer(scan):
             value = match.group(1)
             if luhn_ok(value):
-                found.append(PiiSpan(match.start(1), match.end(1), "credit_card", value))
+                start, end = _origin_span(origins, match.start(1), match.end(1))
+                found.append(PiiSpan(start, end, "credit_card", original[start:end]))
     return found
